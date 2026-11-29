@@ -1,4 +1,7 @@
+use anyhow::{Context, Error};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use tokio_stream::{Stream, StreamExt};
 
 const URL: &str = "https://bhargavs-mac-studio.tail8bceb6.ts.net/v1";
 
@@ -16,7 +19,7 @@ impl std::ops::Deref for ModelList {
 }
 
 #[derive(serde::Deserialize, Debug, Clone)]
-struct Model {
+pub struct Model {
     id: String,
 }
 
@@ -30,16 +33,16 @@ impl std::ops::Deref for Model {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Role {
+pub enum Role {
     System,
     User,
     Assistant,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Message {
-    role: Role,
-    content: String,
+pub struct Message {
+    pub role: Role,
+    pub content: String,
 }
 
 #[derive(Serialize)]
@@ -60,9 +63,9 @@ struct Choice {
 
 pub struct Client {
     selected_model_index: Option<usize>,
-    available_models: Vec<Model>,
     http_client: reqwest::Client,
-    messages: Vec<Message>,
+    pub available_models: Vec<Model>,
+    pub messages: Vec<Message>,
 }
 
 enum Command {
@@ -101,10 +104,20 @@ impl Client {
         self.selected_model_index = Some(model_index);
     }
 
-    async fn chat(
+    pub async fn chat(
         &mut self,
         message: Message,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        if self.available_models.is_empty() {
+            self.load_models().await?;
+            let index = self
+                .available_models
+                .iter()
+                .position(|model| model.id == "mlx-community--Inkling-2-Mini-oQ4e-mtp")
+                .context("Inkling is missing from /v1/models")?;
+            self.select_model(index);
+        }
+
         let index = self.selected_model_index.ok_or("no model selected")?;
         let model = self
             .available_models
@@ -140,15 +153,25 @@ impl Client {
         Ok(text)
     }
 
-    async fn stream_chat(
+    pub async fn stream_chat(
         &mut self,
         message: Message,
-    ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
-        let index = self.selected_model_index.ok_or("no model selected")?;
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Bytes>>> {
+        if self.available_models.is_empty() {
+            self.load_models().await?;
+            let index = self
+                .available_models
+                .iter()
+                .position(|model| model.id == "mlx-community--Inkling-2-Mini-oQ4e-mtp")
+                .context("Inkling is missing from /v1/models")?;
+            self.select_model(index);
+        }
+
+        let index = self.selected_model_index.context("no model selected")?;
         let model = self
             .available_models
             .get(index)
-            .ok_or("invalid model index")?;
+            .with_context(|| format!("invalid model index {index}"))?;
 
         let mut messages: Vec<&Message> = self.messages.iter().collect();
         messages.push(&message);
@@ -162,10 +185,14 @@ impl Client {
                 "stream": true,
             }))
             .send()
-            .await?
-            .error_for_status()?;
+            .await
+            .context("failed to send chat request")?
+            .error_for_status()
+            .context("chat endpoint returned an HTTP error")?;
 
-        Ok(response)
+        Ok(response
+            .bytes_stream()
+            .map(|chunk| chunk.context("failed to read chat stream")))
     }
 }
 

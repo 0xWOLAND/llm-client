@@ -1,4 +1,8 @@
+use std::{sync::Arc, time::Duration};
+
 use egui::text::LayoutJob;
+
+use crate::llm::{Client, Message, Role};
 
 /// We derive Deserialize/Serialize so we can persist app state on shutdown.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -11,6 +15,8 @@ pub struct TemplateApp {
 
     #[serde(skip)] // This how you opt-out of serialization of a field
     value: f32,
+    #[serde(skip)]
+    client: Arc<tokio::sync::Mutex<Client>>,
 }
 
 impl Default for TemplateApp {
@@ -22,6 +28,7 @@ impl Default for TemplateApp {
             // text_output: None,
             text_input: String::new(),
             value: 2.7,
+            client: Arc::new(tokio::sync::Mutex::new(Client::new())),
         }
     }
 }
@@ -81,6 +88,18 @@ impl eframe::App for TemplateApp {
                 ui.text_edit_singleline(&mut self.label);
             });
 
+            egui::ScrollArea::vertical()
+                .auto_shrink(true)
+                .show(ui, |ui| {
+                    if let Ok(client) = self.client.try_lock() {
+                        for message in &client.messages {
+                            ui.label(message.content.as_str());
+                        }
+                    } else {
+                        ui.spinner();
+                    }
+                });
+
             ui.add(egui::Slider::new(&mut self.value, 0.0..=10.0).text("value"));
             if ui.button("Increment").clicked() {
                 self.value += 1.0;
@@ -114,7 +133,18 @@ impl eframe::App for TemplateApp {
             if input_text.response.has_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
             {
-                println!("subtmitted; {:?}", self.text_input);
+                let message = Message {
+                    role: Role::User,
+                    content: std::mem::take(&mut self.text_input),
+                };
+                let client = Arc::clone(&self.client);
+                tokio::spawn(async move {
+                    let mut client = client.lock().await;
+                    match client.chat(message).await {
+                        Ok(text) => println!("{}", text),
+                        Err(err) => eprintln!("Chat failed: {err}"),
+                    }
+                });
                 self.text_input.clear();
             }
 
