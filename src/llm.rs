@@ -1,266 +1,339 @@
-use anyhow::{Context, Error};
-use bytes::Bytes;
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{Context, bail, ensure};
+use eventsource_stream::Eventsource;
+use reqwest::Response;
 use serde::{Deserialize, Serialize};
-use tokio_stream::{Stream, StreamExt};
+use tokio::{
+    sync::mpsc::{self, error::TryRecvError},
+    task::JoinHandle,
+};
+use tokio_stream::StreamExt;
 
-const URL: &str = "https://bhargavs-mac-studio.tail8bceb6.ts.net/v1";
+pub(crate) const URL: &str = "https://bhargavs-mac-studio.tail8bceb6.ts.net/v1";
+const DEFAULT_MODEL: &str = "mlx-community--Inkling-2-Mini-oQ4e-mtp";
 
-#[derive(serde::Deserialize, Debug, Default, Clone)]
-struct ModelList {
-    data: Vec<Model>,
+// model stuff
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Model {
+    pub id: String,
 }
 
-impl std::ops::Deref for ModelList {
-    type Target = [Model];
-
-    fn deref(&self) -> &[Model] {
-        &self.data
-    }
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct ModelList {
+    pub data: Vec<Model>,
+    pub selected: Option<String>,
 }
 
-#[derive(serde::Deserialize, Debug, Clone)]
-pub struct Model {
-    id: String,
-}
-
-impl std::ops::Deref for Model {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.id
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Message {
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Message {
     pub role: Role,
     pub content: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Role {
+    User,
+    Assistant,
+    System,
 }
 
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<&'a Message>,
+    stream: bool,
 }
 
-#[derive(serde::Deserialize)]
-struct ChatResponse {
-    choices: Vec<Choice>,
+// tokio-related structs
+pub(crate) enum Command {
+    Chat {
+        model: String,
+        message: Arc<Message>,
+    },
 }
 
-#[derive(serde::Deserialize)]
-struct Choice {
-    message: Message,
+pub(crate) enum Event {
+    Models(Vec<Model>),
+    ModelError(String),
+    Delta(String),
+    Finished,
+    ChatError(String),
 }
 
-pub struct Client {
-    selected_model_index: Option<usize>,
-    http_client: reqwest::Client,
-    pub available_models: Vec<Model>,
-    pub messages: Vec<Message>,
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Turn {
+    pub user: Arc<Message>,
+    pub reply: String,
+    pub error: Option<String>,
 }
 
-enum Command {
-    Chat { message: Message },
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Client {
+    pub model_list: ModelList,
+    pub turns: Vec<Turn>,
+    pub model_error: Option<String>,
+    pub history: Vec<Arc<Message>>,
+    #[serde(skip)]
+    events_tx: mpsc::Sender<Event>,
+    #[serde(skip)]
+    events_rx: mpsc::Receiver<Event>,
+    #[serde(skip)]
+    http: reqwest::Client,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        let (events_tx, events_rx) = mpsc::channel(64);
+        Self {
+            model_list: Default::default(),
+            turns: Default::default(),
+            model_error: Default::default(),
+            history: Default::default(),
+            events_tx,
+            events_rx,
+            http: Default::default(),
+        }
+    }
 }
 
 impl Client {
     pub fn new() -> Self {
+        let (events_tx, events_rx) = mpsc::channel(64);
+
         Self {
-            selected_model_index: None,
-            available_models: Vec::default(),
-            http_client: reqwest::Client::new(),
-            messages: Vec::default(),
+            model_list: ModelList {
+                ..Default::default()
+            },
+            turns: Vec::new(),
+            history: Vec::new(),
+            model_error: None,
+            http: reqwest::Client::new(),
+            events_tx,
+            events_rx,
         }
     }
 
-    // Client field: available_models: Vec<Model>
+    pub fn submit(&mut self, text: &str) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
+        ensure!(!text.trim().is_empty(), "Enter a message");
 
-    pub async fn load_models(&mut self) -> Result<(), reqwest::Error> {
-        let models: ModelList = self
-            .http_client
+        let model = self.model_list.selected.clone().context("Select a model")?;
+        let message = Arc::new(Message {
+            role: Role::User,
+            content: text.to_owned(),
+        });
+
+        let history = self.history.clone();
+        let http = self.http.clone();
+        let tx = self.events_tx.clone();
+
+        self.turns.push(Turn {
+            user: Arc::clone(&message),
+            reply: String::new(),
+            error: None,
+        });
+
+        Ok(tokio::spawn(async move {
+            let result: anyhow::Result<()> = async {
+                let response = stream_reply(&http, &model, &history, &message).await?;
+                let events = response.bytes_stream().eventsource();
+                tokio::pin!(events);
+
+                while let Some(event) = events.next().await {
+                    let data = event?.data;
+                    if data.trim() == "[DONE]" {
+                        return Ok(());
+                    }
+
+                    let chunk: Chunk = serde_json::from_str(&data)
+                        .with_context(|| format!("Invalid chat stream event: {data}"))?;
+
+                    if let Some(text) = chunk
+                        .choices
+                        .into_iter()
+                        .next()
+                        .and_then(|choice| choice.delta.content)
+                        .filter(|text| !text.is_empty())
+                    {
+                        tx.send(Event::Delta(text))
+                            .await
+                            .context("UI receiver closed")?;
+                    }
+                }
+
+                bail!("Chat stream ended before [DONE]")
+            }
+            .await;
+
+            let terminal = match &result {
+                Ok(()) => Event::Finished,
+                Err(error) => Event::ChatError(format!("{error:#}")),
+            };
+            tx.send(terminal).await.context("UI receiver closed")?;
+            result
+        }))
+    }
+
+    pub fn poll(&mut self) {
+        let event = match self.events_rx.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.error = Some("Backend stopped".into());
+                }
+                return;
+            }
+        };
+
+        match event {
+            Event::Models(models) => {
+                let previous = self.model_list.selected.as_deref();
+                let selected = models
+                    .iter()
+                    .find(|m| Some(m.id.as_str()) == previous)
+                    .or_else(|| models.iter().find(|m| m.id == DEFAULT_MODEL))
+                    .map(|m| m.id.clone());
+
+                self.model_list = ModelList {
+                    data: models,
+                    selected,
+                };
+                self.model_error = None;
+            }
+            Event::ModelError(error) => self.model_error = Some(error),
+            Event::Delta(text) => {
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.reply.push_str(&text);
+                }
+            }
+            Event::Finished => {}
+            Event::ChatError(error) => {
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.error = Some("Backend stopped".into());
+                }
+            }
+        }
+    }
+
+    pub fn refresh_models(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let request = self
+            .http
             .get(format!("{URL}/models"))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .timeout(Duration::from_secs(15));
+        let tx = self.events_tx.clone();
 
-        self.available_models = models.data;
-        self.selected_model_index = None;
+        async move {
+            let result: anyhow::Result<ModelList> = async {
+                let response = request.send().await?;
+                let status = response.status();
+                if !status.is_success() {
+                    bail!("HTTP {status}: {}", response.text().await?);
+                }
+                Ok(response.json().await?)
+            }
+            .await;
+
+            let event = match result {
+                Ok(models) => Event::Models(models.data),
+                Err(err) => Event::ModelError(err.to_string()),
+            };
+            let _ = tx.send(event).await;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Chunk {
+    choices: Vec<Choice>,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    delta: Delta,
+}
+
+#[derive(Deserialize)]
+struct Delta {
+    content: Option<String>,
+}
+
+#[derive(Clone)]
+struct UiEvents {
+    tx: mpsc::Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl UiEvents {
+    async fn send(&self, event: Event) -> anyhow::Result<()> {
+        self.tx.send(event).await.context("UI receiver closed")?;
+        self.ctx.request_repaint();
         Ok(())
     }
-
-    pub fn select_model(&mut self, model_index: usize) {
-        assert!(model_index < self.available_models.len());
-        self.selected_model_index = Some(model_index);
-    }
-
-    pub async fn chat(
-        &mut self,
-        message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        if self.available_models.is_empty() {
-            self.load_models().await?;
-            let index = self
-                .available_models
-                .iter()
-                .position(|model| model.id == "mlx-community--Inkling-2-Mini-oQ4e-mtp")
-                .context("Inkling is missing from /v1/models")?;
-            self.select_model(index);
-        }
-
-        let index = self.selected_model_index.ok_or("no model selected")?;
-        let model = self
-            .available_models
-            .get(index)
-            .ok_or("invalid model index")?;
-
-        let mut messages: Vec<&Message> = self.messages.iter().collect();
-        messages.push(&message);
-
-        let response: ChatResponse = self
-            .http_client
-            .post(format!("{URL}/chat/completions"))
-            .json(&ChatRequest {
-                model: &model.id,
-                messages,
-            })
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        let reply = response
-            .choices
-            .into_iter()
-            .next()
-            .ok_or("server returned no chat choices")?
-            .message;
-
-        let text = reply.content.clone();
-        self.messages.push(message);
-        self.messages.push(reply);
-        Ok(text)
-    }
-
-    pub async fn stream_chat(
-        &mut self,
-        message: Message,
-    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Bytes>>> {
-        if self.available_models.is_empty() {
-            self.load_models().await?;
-            let index = self
-                .available_models
-                .iter()
-                .position(|model| model.id == "mlx-community--Inkling-2-Mini-oQ4e-mtp")
-                .context("Inkling is missing from /v1/models")?;
-            self.select_model(index);
-        }
-
-        let index = self.selected_model_index.context("no model selected")?;
-        let model = self
-            .available_models
-            .get(index)
-            .with_context(|| format!("invalid model index {index}"))?;
-
-        let mut messages: Vec<&Message> = self.messages.iter().collect();
-        messages.push(&message);
-
-        let response = self
-            .http_client
-            .post(format!("{URL}/chat/completions"))
-            .json(&serde_json::json!({
-                "model": &model.id,
-                "messages": messages,
-                "stream": true,
-            }))
-            .send()
-            .await
-            .context("failed to send chat request")?
-            .error_for_status()
-            .context("chat endpoint returned an HTTP error")?;
-
-        Ok(response
-            .bytes_stream()
-            .map(|chunk| chunk.context("failed to read chat stream")))
-    }
 }
 
-#[tokio::test]
-async fn test_models() {
-    let mut client = Client::new();
-    let _ = client.load_models().await.unwrap();
-    println!("{:?}", client.available_models);
-}
+// pub(crate) async fn send(
+//     mut commands: mpsc::Receiver<Command>,
+//     events: mpsc::Sender<Event>,
+//     ctx: egui::Context,
+// ) {
+//     let http = reqwest::Client::new();
+//     let ui = UiEvents { tx: events, ctx };
+//     // let discovery = tokio::spawn(discover_models(http.clone(), ui.clone()));
+//     let mut history: Vec<Arc<Message>> = Vec::new();
 
-#[tokio::test]
-async fn test_chat() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut client = Client::new();
-    client.load_models().await;
+//     while let Some(command) = commands.recv().await {
+//         match command {
+//             Command::Chat { model, message } => {
+//                 let result = stream_reply(&http, &model, &history, &message, &ui).await;
 
-    let index = client
-        .available_models
-        .iter()
-        .position(|model| model.id == "mlx-community--Inkling-2-Mini-oQ4e-mtp")
-        .ok_or("Inkling is missing from /v1/models")?;
-    client.select_model(index);
+//                 let event = match result {
+//                     Ok(reply) => {
+//                         history.push(message);
+//                         history.push(Arc::new(Message {
+//                             role: Role::Assistant,
+//                             content: reply,
+//                         }));
+//                         Event::Finished
+//                     }
+//                     Err(error) => Event::ChatError(format!("{error:#}")),
+//                 };
 
-    let reply = client
-        .chat(Message {
-            role: Role::User,
-            content: "What is the full entry in to be or not to be".into(),
+//                 if ui.send(event).await.is_err() {
+//                     break;
+//                 }
+//             }
+//         }
+//     }
+
+//     // discovery.abort();
+// }
+
+async fn stream_reply(
+    http: &reqwest::Client,
+    model: &str,
+    history: &[Arc<Message>],
+    message: &Message,
+) -> anyhow::Result<Response> {
+    let mut messages: Vec<&Message> = history.iter().map(Arc::as_ref).collect();
+    messages.push(message);
+
+    let response = http
+        .post(format!("{URL}/chat/completions"))
+        .json(&ChatRequest {
+            model,
+            messages,
+            stream: true,
         })
+        .send()
         .await?;
 
-    println!("{reply}");
-    assert!(!reply.trim().is_empty(), "expected a nonempty reply");
-    assert_eq!(client.messages.len(), 2, "expected both turns in history");
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_stream_chat() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::io::{self, Write};
-
-    let mut client = Client::new();
-    client.load_models().await?;
-
-    let index = client
-        .available_models
-        .iter()
-        .position(|model| model.id == "mlx-community--Inkling-2-Mini-oQ4e-mtp")
-        .ok_or("Inkling is missing from /v1/models")?;
-    client.select_model(index);
-
-    let mut response = client
-        .stream_chat(Message {
-            role: Role::User,
-            content: "Count from one to five.".into(),
-        })
-        .await?;
-
-    let mut body = Vec::new();
-    let mut stdout = io::stdout();
-    while let Some(chunk) = response.chunk().await? {
-        stdout.write_all(&chunk)?;
-        stdout.flush()?;
-        body.extend_from_slice(&chunk);
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await?;
+        bail!("HTTP {status}: {body}")
     }
-
-    let body = std::str::from_utf8(&body)?;
-    assert!(
-        body.lines().any(|line| line.trim_end() == "data: [DONE]"),
-        "expected the stream to finish with [DONE]"
-    );
-    Ok(())
+    Ok(response)
 }

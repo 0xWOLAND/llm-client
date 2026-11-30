@@ -23,6 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio-stream = "0.1.19"
 bytes = "1.12.2"
+eventsource-stream = "0.2.3"
 
 # native:
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
