@@ -46,14 +46,6 @@ struct ChatRequest<'a> {
     stream: bool,
 }
 
-// tokio-related structs
-pub(crate) enum Command {
-    Chat {
-        model: String,
-        message: Arc<Message>,
-    },
-}
-
 pub(crate) enum Event {
     Models(Vec<Model>),
     ModelError(String),
@@ -258,20 +250,6 @@ struct Choice {
 #[derive(Deserialize)]
 struct Delta {
     content: Option<String>,
-}
-
-#[derive(Clone)]
-struct UiEvents {
-    tx: mpsc::Sender<Event>,
-    ctx: egui::Context,
-}
-
-impl UiEvents {
-    async fn send(&self, event: Event) -> anyhow::Result<()> {
-        self.tx.send(event).await.context("UI receiver closed")?;
-        self.ctx.request_repaint();
-        Ok(())
-    }
 }
 
 // pub(crate) async fn send(
